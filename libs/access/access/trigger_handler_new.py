@@ -152,8 +152,15 @@ def write_triggers(
         list(missing_segments), dtype=[("start", "<f8"), ("end", "<f8")]
     )
     categorized = categorize_triggers(triggers, segment_dir=segment_dir)
+
+    trigger_times = triggers['time']
+    # 8_3431.00-3449.00
+    fil = [1402863432, 1402863450]
+    mask = [ (int(t) in fil) for t in trigger_times ]
+
     with h5py.File(output_path, "w") as hdf_file:
-        hdf_file.create_dataset("triggers", data=triggers)
+        hdf_file.create_dataset("triggers", data=triggers[mask])
+        # hdf_file.create_dataset("triggers", data=triggers)
         hdf_file.create_dataset("missing_segments", data=missing)
         for category in (*CATEGORIES, "none"):
             hdf_file.create_group(category).create_dataset(

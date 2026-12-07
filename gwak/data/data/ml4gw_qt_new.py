@@ -284,6 +284,8 @@ def write_outlier_qtransforms(
     whiten_length: float = 60,
     duration: float = 1,
     buffer_seconds: float = 1,
+    lowpass_frequency: float = 2047,
+    highpass_frequency: float = 10,
     spectrogram_shape: tuple[int, int] = (256, 256),
     batch_size: int = 32,
 ) -> None:
@@ -301,12 +303,12 @@ def write_outlier_qtransforms(
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     nyquist = sample_rate / 2
-    lowpass_frequency = min(2047, nyquist)
+    lowpass_frequency = min(lowpass_frequency, nyquist)
     preprocessor = PreprocessBundle(
         sample_rate=sample_rate, #
         fftlength=fft_length,
         fftaveraging="median",
-        highpass=30, #
+        highpass=highpass_frequency, #
         lowpass=lowpass_frequency, #
         padding_length=2 * buffer_seconds,
         psd_length=whiten_length,
