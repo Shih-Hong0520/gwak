@@ -220,18 +220,9 @@ def preprocess_batch(
 
 
 def store_qscan_batch(
-    datasets, indices, raw_waveforms, trigger_qs, preprocessor, device,
-    sample_rate, duration,
-    spectrogram_shape, buffer_samples, samples_per_trigger,
+    datasets, indices, results, used_q, ranges, spectrogram_shape,
 ):
-    """Preprocess a batch and store its Q-transforms and frequency axes."""
-    if not raw_waveforms:
-        return
-    with torch.inference_mode():
-        results, used_q, ranges = run_qscan_batch(
-            raw_waveforms, trigger_qs, preprocessor, device, sample_rate,
-            duration, spectrogram_shape, buffer_samples, samples_per_trigger,
-        )
+    """Store an already processed batch and its frequency axes."""
     spectrograms, chosen_q, frequency_ranges, frequency_bins = datasets
     for local_index, trigger_index in enumerate(indices):
         fmin, fmax = ranges[local_index]
@@ -244,17 +235,15 @@ def store_qscan_batch(
 
 
 def process_ifo(
-    output_file, input_dir, outlier_name, ifo, channel, hoft_dir,
+    triggers, outlier_name, ifo, channel, hoft_dir,
     sample_rate, whiten_length, duration, buffer_seconds,
     spectrogram_shape, batch_size, preprocessor, device,
 ):
-    """Process one detector's triggers and persist its Q-transform output."""
-    triggers = read_triggers(input_dir / f"{ifo}_triggers.h5")
+    """Yield processed Q-transform batches for one detector."""
     trigger_times = triggers["time"]
     trigger_qs = np.asarray(triggers["q"], dtype=np.float64)
     count = len(trigger_times)
     print(f"{outlier_name}: processing {count} {ifo} triggers")
-    datasets = create_ifo_datasets(output_file.create_group(ifo), triggers, spectrogram_shape)
 
     for start in range(0, count, batch_size):
         stop = min(start + batch_size, count)
@@ -262,17 +251,34 @@ def process_ifo(
             trigger_times, start, stop, ifo, channel, hoft_dir, sample_rate,
             whiten_length, duration, buffer_seconds,
         )
-        store_qscan_batch(
-            datasets, indices, waveforms, trigger_qs[indices], preprocessor,
-            device, sample_rate, duration,
-            spectrogram_shape, round(buffer_seconds * sample_rate),
-            round(duration * sample_rate),
-        )
+        if waveforms:
+            with torch.inference_mode():
+                results, used_q, ranges = run_qscan_batch(
+                    waveforms,
+                    trigger_qs[indices],
+                    preprocessor,
+                    device,
+                    sample_rate,
+                    duration,
+                    spectrogram_shape,
+                    round(buffer_seconds * sample_rate),
+                    round(duration * sample_rate),
+                )
+            yield indices, results, used_q, ranges
         if stop % 32 == 0 or stop == count:
             print(f"  {ifo}: {stop}/{count}")
 
 
-def write_outlier_qtransforms(
+def save_ifo(ifo_group, triggers, processed_batches, spectrogram_shape):
+    """Create one detector's datasets and save its processed batches."""
+    datasets = create_ifo_datasets(ifo_group, triggers, spectrogram_shape)
+    for indices, results, used_q, ranges in processed_batches:
+        store_qscan_batch(
+            datasets, indices, results, used_q, ranges, spectrogram_shape
+        )
+
+
+def gwak_outlier_qtransform(
     outlier_configs: Mapping[str, Path | str],
     project_name: str,
     out_dir: Path | str | None = None,
@@ -289,7 +295,7 @@ def write_outlier_qtransforms(
     spectrogram_shape: tuple[int, int] = (256, 256),
     batch_size: int = 32,
 ) -> None:
-    """Create Q-transform spectrograms for triggers produced by Omicron check."""
+    """Process Omicron triggers and save their Q-transform spectrograms."""
     if out_dir is None:
         out_dir = Path(os.environ["GWAK_OUTPUT_DIR"])
     out_dir = Path(out_dir)
@@ -331,11 +337,18 @@ def write_outlier_qtransforms(
             output_file.attrs["spectrogram_shape"] = spectrogram_shape
 
             for ifo in ifos:
-                process_ifo(
-                    output_file, input_dir, outlier_name, ifo, channel, hoft_dir,
+                triggers = read_triggers(input_dir / f"{ifo}_triggers.h5")
+                processed_batches = process_ifo(
+                    triggers, outlier_name, ifo, channel, hoft_dir,
                     sample_rate, whiten_length, duration,
                     buffer_seconds, spectrogram_shape, batch_size,
                     preprocessor, device,
+                )
+                save_ifo(
+                    output_file.create_group(ifo),
+                    triggers,
+                    processed_batches,
+                    spectrogram_shape,
                 )
 
             time_bins = output_file.create_dataset(
@@ -394,7 +407,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    write_outlier_qtransforms(
+    gwak_outlier_qtransform(
         outlier_configs=args.outlier_configs,
         project_name=args.project_name,
         out_dir=args.out_dir,
