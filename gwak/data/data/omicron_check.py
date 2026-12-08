@@ -10,17 +10,18 @@ uv run --project /home/shihhong.hsu/gwak/gwak/data/pyproject.toml \
 '''
 
 import argparse
-import re
-import os
 from pathlib import Path
+import re
 from typing import Iterable, Mapping
 
-import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import LogLocator
 
-from access.trigger_handler import (
+from machinery.loggers import gwak_output_dir
+
+from access.trigger_io import resolve_oulier_config
+from access.trigger_handler_new import (
     categorize_triggers,
     find_missing_intervals,
     find_trigger_files,
@@ -33,22 +34,9 @@ from access.trigger_handler import (
 HISTOGRAM_RANGES = {
     "frequency": (30, 10000),
     "snr": (4, 3000),
-    # "time": (1400000000, 1410000000),
-    "q": (4, 150)
+    "q": (4, 150),
 }
 SEGMENT_PATTERN = re.compile(r"-(\d+)-(\d+)\.h5$")
-
-
-def load_outlier_config(outlier_path: Path | str) -> dict[str, np.ndarray]:
-    """Load a GWAK outlier HDF5 configuration into NumPy arrays."""
-    with h5py.File(outlier_path, "r") as hdf_file:
-        required = {"event_start", "event_end", "shifts"}
-        missing = required.difference(hdf_file.keys())
-        if missing:
-            raise KeyError(
-                f"{outlier_path} is missing datasets: {', '.join(sorted(missing))}"
-            )
-        return {key: hdf_file[key][:] for key in hdf_file}
 
 
 def apply_omicron_event_windows(
@@ -115,7 +103,9 @@ def plot_trigger_comparison(
         outlier_counts, _ = np.histogram(outlier_triggers[name], bins=bins)
 
         axis.stairs(
-            trigger_counts / len(triggers) if len(triggers) else np.zeros_like(trigger_counts),
+            trigger_counts / len(triggers)
+            if len(triggers)
+            else np.zeros_like(trigger_counts),
             bins,
             label="omicron",
         )
@@ -203,7 +193,9 @@ def plot_trigger_comparison(
                 bins,
                 label=f"outlier: {len(outlier_triggers)} trg. in {outlier_time:.0f} s",
             )
-        comparison_axis.set_title(f"Trigger times (bin width: {t_window} s): {ifo}:{channel}")
+        comparison_axis.set_title(
+            f"Trigger times (bin width: {t_window} s): {ifo}:{channel}"
+        )
         comparison_axis.set_xlabel("Trigger time [GPS seconds]")
         comparison_axis.set_ylabel("Number of triggers")
         comparison_axis.set_yscale("log")
@@ -217,27 +209,35 @@ def plot_trigger_comparison(
 def run_omicron_check(
     outlier_configs: Mapping[str, Path | str],
     project_name: str,
-    out_dir: Path | str = Path(os.environ["GWAK_OUTPUT_DIR"]),
+    out_dir: Path | str | None = None,
     trigger_root: Path | str = "/home/detchar/triggers",
     ifos: Iterable[str] = ("H1", "L1"),
     channel: str = "GDS_CALIB_STRAIN_NOLINES",
     check_buffer: float = 5.0,
     correction: float = -1.25,
 ) -> None:
-    """Compare GWAK outlier windows against archived Omicron triggers."""
-    out_dir = Path(out_dir)
+    """Run the Omicron comparison workflow for each outlier model."""
     for outlier_name, outlier_path in outlier_configs.items():
-        outlier_result = load_outlier_config(outlier_path)
-        output_dir = out_dir / "omicron_check" / project_name / outlier_name
+        # 1. Load outlier-event metadata and create the model output directory.
+        outlier_result = resolve_oulier_config(outlier_path).get_full_result()
+        output_dir = gwak_output_dir( suffix=f'omicron_check/{project_name}/{outlier_name}' )()
+        print(f'the output_dir: {output_dir}')
         output_dir.mkdir(parents=True, exist_ok=True)
 
         for ifo in ifos:
+            # 2. Translate GWAK intervals to detector time, including margins.
             interval_starts, interval_ends = apply_omicron_event_windows(
                 outlier_result,
                 ifo,
                 check_buffer=check_buffer,
                 correction=correction,
             )
+            if interval_starts.size == 0:
+                raise ValueError(
+                    f"{outlier_path} contains no outlier intervals for {ifo}"
+                )
+
+            # 3. Find and load Omicron files covering the requested intervals.
             trigger_dir = omicron_trigger_path(trigger_root, ifo, channel)
             files, segments = find_trigger_files(
                 trigger_dir,
@@ -250,8 +250,9 @@ def run_omicron_check(
                     f"No Omicron trigger files for {ifo}:{channel} overlap "
                     f"{outlier_name}"
                 )
-
             triggers = load_triggers(files)
+
+            # 4. Select coincident triggers and split both populations by DQ.
             outlier_triggers = select_triggers_in_intervals(
                 triggers,
                 interval_starts,
@@ -260,8 +261,12 @@ def run_omicron_check(
             categorized_triggers = categorize_triggers(triggers)
             categorized_outliers = categorize_triggers(outlier_triggers)
             segment_time = sum(end - start for start, end in segments)
-            outlier_time = sum(ends - starts for starts, ends in zip(interval_starts, interval_ends))
+            outlier_time = sum(
+                ends - starts
+                for starts, ends in zip(interval_starts, interval_ends)
+            )
 
+            # 5. Plot overall and category-specific trigger comparisons.
             plot_trigger_comparison(
                 triggers,
                 outlier_triggers,
@@ -282,6 +287,8 @@ def run_omicron_check(
                     output_dir / f"{ifo}:{channel}_{category}.png",
                     category=category,
                 )
+
+            # 6. Save selected triggers and intervals with no selected trigger.
             missing = find_missing_intervals(
                 outlier_triggers,
                 interval_starts,
@@ -297,6 +304,7 @@ def run_omicron_check(
                 f"{len(outlier_triggers)} outlier triggers, "
                 f"{len(missing)} missing intervals"
             )
+
 
 
 def parse_config_pairs(values: Iterable[str]) -> dict[str, Path]:
@@ -321,9 +329,17 @@ def parse_args():
         required=True,
         help="NAME=/path/to/outlier_config.h5 (repeatable)",
     )
-    parser.add_argument("--project-name", default="omicron_check")
-    parser.add_argument("--out-dir", type=Path, default=Path(os.environ["GWAK_OUTPUT_DIR"]))
-    parser.add_argument("--trigger-root", type=Path, default=Path("/home/detchar/triggers"))
+    parser.add_argument("--project-name", default="omicron_check_new")
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=gwak_output_dir()(),
+    )
+    parser.add_argument(
+        "--trigger-root",
+        type=Path,
+        default=Path("/home/detchar/triggers"),
+    )
     parser.add_argument("--ifos", nargs="+", default=["H1", "L1"])
     parser.add_argument("--channel", default="GDS_CALIB_STRAIN_NOLINES")
     parser.add_argument("--check-buffer", type=float, default=5.0)
@@ -333,12 +349,12 @@ def parse_args():
     return args
 
 
-def main():
+def main() -> None:
     args = parse_args()
     run_omicron_check(
         outlier_configs=args.outlier_configs,
-        out_dir=args.out_dir,
         project_name=args.project_name,
+        out_dir=args.out_dir,
         trigger_root=args.trigger_root,
         ifos=args.ifos,
         channel=args.channel,

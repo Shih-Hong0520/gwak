@@ -1,5 +1,3 @@
-"""Trigger file and interval helpers, with the same API as trigger_handler."""
-
 import glob
 import re
 from pathlib import Path
